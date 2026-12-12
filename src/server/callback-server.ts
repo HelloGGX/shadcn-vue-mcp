@@ -8,6 +8,16 @@ import { parse as parseUrl } from "url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const previewerPath = path.join(__dirname, "previewer");
+
+function isWithinDirectory(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return (
+    relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+}
 
 export interface CallbackResponse {
   data?: any;
@@ -78,32 +88,64 @@ export class CallbackServer {
     return params;
   }
 
-  private async serveStatic(res: ServerResponse, filepath: string) {
-    try {
-      const stat = await fs.promises.stat(filepath);
+  private async readPreviewAsset(root: string, filepath: string) {
+    if (!isWithinDirectory(root, filepath)) return null;
 
-      if (stat.isDirectory()) {
-        filepath = path.join(filepath, "index.html");
+    let canonicalPath = await fs.promises.realpath(filepath);
+    if (!isWithinDirectory(root, canonicalPath)) return null;
+
+    let stat = await fs.promises.stat(canonicalPath);
+    if (stat.isDirectory()) {
+      filepath = path.join(filepath, "index.html");
+      canonicalPath = await fs.promises.realpath(
+        path.join(canonicalPath, "index.html")
+      );
+      if (!isWithinDirectory(root, canonicalPath)) return null;
+      stat = await fs.promises.stat(canonicalPath);
+    }
+    if (!stat.isFile()) return null;
+
+    const ext = path.extname(filepath);
+    const contentType = this.mimeTypes[ext] || "application/octet-stream";
+    const content = await fs.promises.readFile(canonicalPath);
+    return { content, contentType };
+  }
+
+  private async serveStatic(res: ServerResponse, pathname: string) {
+    try {
+      const root = await fs.promises.realpath(previewerPath);
+      const indexPath = path.join(root, "index.html");
+      const filepath = path.join(
+        root,
+        pathname === "/" ? "index.html" : pathname
+      );
+      const readIfPresent = async (filename: string) => {
+        try {
+          return await this.readPreviewAsset(root, filename);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+          throw err;
+        }
+      };
+
+      let asset = await readIfPresent(filepath);
+      // Fall back only for missing files, never for rejected paths.
+      if (asset === undefined && filepath !== indexPath) {
+        asset = await readIfPresent(indexPath);
       }
 
-      const ext = path.extname(filepath);
-      const contentType = this.mimeTypes[ext] || "application/octet-stream";
+      if (!asset) {
+        res.writeHead(404);
+        res.end("Not found");
+        return;
+      }
 
-      const content = await fs.promises.readFile(filepath);
-
-      res.writeHead(200, { "Content-Type": contentType });
-      res.end(content, "utf-8");
+      res.writeHead(200, { "Content-Type": asset.contentType });
+      res.end(asset.content, "utf-8");
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        const previewerPath = path.join(__dirname, "./previewer");
-        const indexPath = path.join(previewerPath, "index.html");
-
-        if (filepath !== indexPath) {
-          await this.serveStatic(res, indexPath);
-        } else {
-          res.writeHead(404);
-          res.end("Not found");
-        }
+        res.writeHead(404);
+        res.end("Not found");
       } else {
         res.writeHead(500);
         res.end("Internal server error");
@@ -156,12 +198,7 @@ export class CallbackServer {
     }
 
     // Serve static files or send index.html
-    const previewerPath = path.join(__dirname, "./previewer");
-    const filePath = path.join(
-      previewerPath,
-      pathname === "/" ? "index.html" : pathname
-    );
-    await this.serveStatic(res, filePath);
+    await this.serveStatic(res, pathname);
   };
 
   private async shutdown(): Promise<void> {
